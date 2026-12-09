@@ -1,0 +1,13 @@
+[Unit]
+Description=starcap - metered data budget with fast/heavy lanes
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/starcap watch
+ExecStopPost=/usr/local/bin/starcap off
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

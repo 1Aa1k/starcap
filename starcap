@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""starcap - hold a Linux machine to a metered data budget, keep light traffic fast.
+
+Built for the Starlink roam plans (a fixed GB budget per month), works on any
+capped link: a phone hotspot, rural LTE, hotel Wi-Fi. While the machine is on a
+capped network (see `capped_when`) the daemon does two things, system wide:
+
+1. BUDGET, PACED PER DAY. The cycle budget is spread over the days of the
+   billing cycle: 100G over 31 days allows 3.23G by the end of day 1, 6.45G by
+   day 2, and so on - unused days roll forward. Past the allowance the whole
+   link drops to `over_rate` until tomorrow's share lands or you run
+   `starcap bump 10G`. It slows rather than blocks, so chat, ssh and
+   `starcap bump` itself keep working.
+
+2. LANES. Every connection starts in the fast lane. Once one has downloaded
+   `heavy_down` bytes (or uploaded `heavy_up`) it is marked heavy for life and
+   moves to a lane capped at `heavy_rate`. Pages, API calls and ssh never get
+   there; a model pull or video download crawls.
+
+How the lanes work: nftables stamps a bit on the conntrack entry once
+`ct reply bytes` passes the threshold. Egress: postrouting copies that bit to
+the packet mark and an HTB `fw` filter routes it to the slow class. Ingress:
+tc runs BEFORE netfilter, so the ingress filter uses `action connmark` to pull
+the conntrack mark onto the packet, then redirects it to an IFB where the same
+HTB lives. Tailscale's own WireGuard socket (fwmark 0x80000) is exempt on the
+physical side; the flows INSIDE the tunnel are shaped on tailscale0 instead, so
+a big copy over the tailnet is still heavy. Connections named in `exempt`
+(`starcap exempt <address> <udp ports>`) never turn heavy at all - a real-time
+stream that must hold its speed well past the threshold. Their bytes still
+count against the budget.
+
+Honest limit: shaping inbound slows the sender (TCP backs off) - it does not
+refuse bytes. A heavy download still uses data, just ~1.8 GB/hour at 4 Mbit
+instead of the full line, which buys time to notice. Only this machine's
+traffic is counted; other devices on the same network are not.
+"""
+
+import datetime as dt
+import ipaddress
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import time
+
+IFB = "ifbcap0"
+STATE_DIR = os.environ.get("STARCAP_DIR", "/var/lib/starcap")
+CONFIG = os.path.join(STATE_DIR, "config.json")   # settings, CLI writes
+USAGE = os.path.join(STATE_DIR, "usage.json")     # daemon writes
+NFT_TABLE = "starcap"
+# Other tools (NetworkManager reconnects, other shapers) can wipe our qdiscs;
+# the poll is short so a wipe leaves the link unshaped for at most this long.
+POLL_SEC = 2
+
+DEFAULTS = {
+    "budget": "100G",         # per cycle, paced per day (see allowance); this machine only
+    "cycle_day": 1,           # day of month the billing cycle resets
+    "iface": "auto",          # interface to count + shape; auto = default route
+    "also_shape": ["tailscale0"],  # tunnels riding the capped link, if present
+    # When is the network capped? Any match counts. Default: Starlink, by SSID
+    # or by the dish's gRPC port (answers behind the router even if renamed).
+    # {"always": true} for a machine that is only ever on a capped link.
+    "capped_when": {"ssid_contains": ["starlink"],
+                    "tcp_reachable": ["192.168.100.1:9200"]},
+    "touch_while_active": [],  # files to create while shaping (pause other shapers)
+    "exempt": [],              # connections that never turn heavy: {"to": address, "udp": [ports]}
+    "heavy_down": "25M",      # a connection past this many bytes in is heavy
+    "heavy_up": "100M",       # ...or this many out
+    "heavy_rate": "4mbit",    # slow lane ceiling
+    "line_rate": "500mbit",   # above any Starlink speed: the fast lane is unshaped
+    "over_rate": "2mbit",     # whole link once the budget is spent
+    "over_heavy_rate": "256kbit",
+}
+WARN_AT = (0.5, 0.8, 1.0)
+
+MARK_HEAVY = 0x1
+MARK_EXEMPT = 0x2
+LANE_MASK = 0x3
+ROOT = "5"  # tc root handle; not 1:, which other shapers tend to assume is theirs
+# HTB's default burst (~1.6 KB) can hold a 500mbit class well under its rate
+# on timer granularity; the fast lane must never be what slows things down.
+BURST = "256k"
+SIZE_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+
+
+# ---------- pure helpers (tested) ----------
+
+def parse_size(text):
+    """'20G' -> bytes. Raises on anything else rather than guessing."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?\s*", str(text), re.I)
+    if not m:
+        raise ValueError(f"unparseable size: {text!r}")
+    return int(float(m.group(1)) * SIZE_UNITS[m.group(2).upper()])
+
+
+def fmt_size(n):
+    for unit in ("T", "G", "M", "K"):
+        if abs(n) >= SIZE_UNITS[unit]:
+            return f"{n / SIZE_UNITS[unit]:.2f} {unit}B"
+    return f"{n} B"
+
+
+def cycle_start(today, cycle_day):
+    """Start date of the billing cycle containing `today`. A cycle_day past the
+    end of a short month clamps to that month's last day."""
+    if not 1 <= cycle_day <= 31:
+        raise ValueError(f"cycle_day must be 1..31, got {cycle_day}")
+
+    def clamp(year, month):
+        nxt = dt.date(year + month // 12, month % 12 + 1, 1)
+        return min(cycle_day, (nxt - dt.timedelta(days=1)).day)
+
+    start = dt.date(today.year, today.month, clamp(today.year, today.month))
+    if today >= start:
+        return start
+    year, month = (today.year, today.month - 1) if today.month > 1 else (today.year - 1, 12)
+    return dt.date(year, month, clamp(year, month))
+
+
+CYCLE_PROBE_DAYS = 35  # > longest cycle (31), < two shortest (56): lands in the next cycle
+
+
+def cycle_bounds(today, cycle_day):
+    start = cycle_start(today, cycle_day)
+    return start, cycle_start(start + dt.timedelta(days=CYCLE_PROBE_DAYS), cycle_day)
+
+
+def allowance(budget, today, cycle_day, extra=0):
+    """What may be used by the end of `today`: the cycle budget spread evenly over
+    its days ("100G / days of the month"), unused days rolling forward, plus any
+    `bump` this cycle. Over it, the link slows until tomorrow's share lands."""
+    start, end = cycle_bounds(today, cycle_day)
+    day_n = (today - start).days + 1
+    return budget * day_n // (end - start).days + extra
+
+
+def counter_delta(prev, cur):
+    """Bytes since the last read. A counter that went DOWN means the interface
+    was re-created (reconnect, driver reload): count from zero, never negative."""
+    if prev is None:
+        return 0
+    return cur - prev if cur >= prev else cur
+
+
+def roll_usage(usage, start):
+    """Fresh totals when a new cycle starts; otherwise unchanged."""
+    if usage.get("cycle") == start.isoformat():
+        return usage
+    return {"cycle": start.isoformat(), "rx": 0, "tx": 0, "warned": [], "extra": 0,
+            "last_rx": usage.get("last_rx"), "last_tx": usage.get("last_tx"),
+            "last_dev": usage.get("last_dev")}
+
+
+def parse_until(text, today):
+    """`30d` or `2026-11-24` -> the date limits come back on."""
+    m = re.fullmatch(r"(\d+)d", text.strip())
+    until = today + dt.timedelta(days=int(m.group(1))) if m else dt.date.fromisoformat(text.strip())
+    if until <= today:
+        raise ValueError(f"pause must end after today, got {until}")
+    return until
+
+
+def paused_until(cfg, today):
+    """Date the pause ends, or None. Expiry is checked here, so a pause can
+    never outlive its date even if nobody runs `resume`."""
+    raw = cfg.get("paused_until")
+    if not raw:
+        return None
+    until = dt.date.fromisoformat(raw)
+    return until if today < until else None
+
+
+def decide_mode(capped, used, budget):
+    if not capped:
+        return "off"
+    return "over" if used >= budget else "normal"
+
+
+def prune_warnings(used, budget, warned):
+    """After a bump, thresholds now above usage must be able to fire again."""
+    return [w for w in warned if used >= budget * w]
+
+
+def new_warnings(used, budget, warned):
+    return [w for w in WARN_AT if used >= budget * w and w not in warned]
+
+
+# ---------- state ----------
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return dict(default)
+
+
+def save_json(path, data):
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    cfg.update(load_json(CONFIG, {}))
+    return cfg
+
+
+# ---------- system ----------
+
+def run(*cmd, check=True):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if check and res.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)}: {res.stderr.strip()}")
+    return res
+
+
+def log(msg):
+    print(f"starcap: {msg}", flush=True)
+
+
+def default_iface():
+    out = run("ip", "-o", "route", "show", "default", check=False).stdout.split()
+    return out[out.index("dev") + 1] if "dev" in out else None
+
+
+def iface_of(cfg):
+    return default_iface() if cfg["iface"] == "auto" else cfg["iface"]
+
+
+def current_ssid(dev):
+    try:
+        out = run("iw", "dev", dev, "link", check=False).stdout
+    except FileNotFoundError:
+        return ""
+    m = re.search(r"^\s*SSID: (.*)$", out, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def parse_hostport(text):
+    host, _, port = text.rpartition(":")
+    if not host or not port.isdigit():
+        raise ValueError(f"tcp_reachable wants host:port, got {text!r}")
+    return host, int(port)
+
+
+def on_capped_network(cfg):
+    """Cheap checks first: forced, then SSID, then a 1 s TCP probe."""
+    rule = cfg["capped_when"]
+    if rule.get("always"):
+        return True
+    dev = iface_of(cfg)
+    if dev is None:
+        return False
+    ssid = current_ssid(dev).lower()
+    if ssid and any(w.lower() in ssid for w in rule.get("ssid_contains", [])):
+        return True
+    for target in rule.get("tcp_reachable", []):
+        try:
+            with socket.create_connection(parse_hostport(target), timeout=1):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def read_counters(dev):
+    base = f"/sys/class/net/{dev}/statistics"
+    with open(f"{base}/rx_bytes") as rx, open(f"{base}/tx_bytes") as tx:
+        return int(rx.read()), int(tx.read())
+
+
+def dev_exists(dev):
+    return os.path.exists(f"/sys/class/net/{dev}")
+
+
+def notify(title, body):
+    """Desktop popup from a root daemon: post on every logged-in user's session bus."""
+    log(f"{title}: {body}")
+    try:
+        uids = [int(d) for d in os.listdir("/run/user") if d.isdigit()]
+    except FileNotFoundError:
+        return
+    for uid in uids:
+        bus = f"/run/user/{uid}/bus"
+        if uid == 0 or not os.path.exists(bus):
+            continue
+        try:
+            user = pwd.getpwuid(uid).pw_name
+            run("sudo", "-u", user, f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}",
+                "notify-send", "-u", "critical", "-a", "starcap", title, body, check=False)
+        except (KeyError, FileNotFoundError):
+            continue
+
+
+def parse_ports(text):
+    """[47998,47999] from "47998,47999" (the CLI form), or ValueError."""
+    try:
+        ports = [int(p) for p in text.split(",")]
+    except (AttributeError, ValueError):
+        raise ValueError(f"ports like 47998,47999, got {text!r}") from None
+    if not ports or not all(type(p) is int and 1 <= p <= 65535 for p in ports):
+        raise ValueError(f"ports from 1 to 65535, got {text!r}")
+    return ports
+
+
+def exempt_rules(cfg):
+    """(rule for the out chain, rule for the pre chain) for every protocol of every exempt entry.
+
+    `exempt` names connections that must never turn heavy: a real-time stream that has to
+    hold its speed long past `heavy_down`. The out chain sees this machine's packets to the
+    host and the pre chain the host's packets back; whichever speaks first stamps the
+    connection. The bytes still count against the budget.
+
+    The text goes into a ruleset loaded as root, so nothing is passed through as typed:
+    the address is parsed and printed back by the ipaddress module, ports must be ints,
+    and anything else is a ValueError."""
+    entries = cfg.get("exempt")
+    if entries is None:
+        entries = []
+    if not isinstance(entries, list):
+        raise ValueError(f"exempt must be a list of entries, got {entries!r}")
+    rules = []
+    for entry in entries:
+        address = entry.get("to") if isinstance(entry, dict) else None
+        # str only: an int also parses as an address, and a zone id (%eth0) is not nft syntax
+        if type(address) is not str or "%" in address:
+            raise ValueError(f"exempt 'to' must be an IP address or prefix, got {entry!r}")
+        try:
+            net = ipaddress.ip_network(address, strict=False)
+        except ValueError:
+            raise ValueError(f"exempt 'to' must be an IP address or prefix, got {entry!r}") from None
+        host = net if net.prefixlen < net.max_prefixlen else net.network_address
+        family = "ip" if net.version == 4 else "ip6"
+        before = len(rules)
+        for proto in ("udp", "tcp"):
+            ports = entry.get(proto)
+            if not ports:  # not named, or empty: the other protocol may still be
+                continue
+            if not isinstance(ports, list) or not all(type(p) is int and 1 <= p <= 65535 for p in ports):
+                raise ValueError(f"exempt {proto} ports must be a list of numbers 1-65535, got {ports!r}")
+            listed = "{ " + ", ".join(str(p) for p in ports) + " }"
+            rules.append((f"{family} daddr {host} {proto} dport {listed} ct mark set ct mark or {MARK_EXEMPT:#x}",
+                          f"{family} saddr {host} {proto} sport {listed} ct mark set ct mark or {MARK_EXEMPT:#x}"))
+        if len(rules) == before:
+            raise ValueError(f"exempt entry needs udp or tcp ports, got {entry!r}")
+    return rules
+
+
+def describe_exempt(cfg):
+    """One line for `status`: each exempt flow, or why the list cannot be loaded."""
+    try:
+        exempt_rules(cfg)  # only the validation matters here
+    except ValueError as e:
+        return f"INVALID, nothing is exempt: {e}"
+    flows = [f"{entry['to']} {proto} {','.join(str(p) for p in entry[proto])}"
+             for entry in (cfg.get("exempt") or []) for proto in ("udp", "tcp") if entry.get(proto)]
+    return "; ".join(flows) or "none"
+
+
+def nft_rules(cfg):
+    down, up = parse_size(cfg["heavy_down"]), parse_size(cfg["heavy_up"])
+    exempt = exempt_rules(cfg)
+    # one rule per line, indented to sit inside a chain; nothing added when the list is empty
+    out_rules = "".join(f"    {rule}\n" for rule, _ in exempt)
+    pre_rules = "".join(f"    {rule}\n" for _, rule in exempt)
+    return f"""
+table inet {NFT_TABLE} {{
+  chain classify {{
+    ct mark and {MARK_EXEMPT:#x} == {MARK_EXEMPT:#x} return
+    ct reply bytes > {down} ct mark set ct mark or {MARK_HEAVY:#x}
+    ct original bytes > {up} ct mark set ct mark or {MARK_HEAVY:#x}
+  }}
+  chain out {{
+    type filter hook output priority mangle + 20; policy accept;
+    meta mark and 0x00ff0000 == 0x00080000 ct mark set ct mark or {MARK_EXEMPT:#x}
+{out_rules}    jump classify
+  }}
+  chain pre {{
+    type filter hook prerouting priority mangle + 20; policy accept;
+{pre_rules}    jump classify
+  }}
+  chain post {{
+    type filter hook postrouting priority mangle + 20; policy accept;
+    ct mark and {LANE_MASK:#x} == {MARK_HEAVY:#x} meta mark set meta mark or {MARK_HEAVY:#x}
+  }}
+}}
+"""
+
+
+def htb(dev, total, heavy):
+    """Root HTB on dev: fast lane (default) and heavy lane.
+
+    Handle 5:, not 1:, on purpose: other shaping scripts commonly treat any
+    `htb 1:` root as their own and delete it, which would silently unshape the
+    link every few seconds."""
+    run("tc", "qdisc", "del", "dev", dev, "root", check=False)
+    run("tc", "qdisc", "add", "dev", dev, "root", "handle", f"{ROOT}:", "htb", "default", "10")
+    run("tc", "class", "add", "dev", dev, "parent", f"{ROOT}:", "classid", f"{ROOT}:1",
+        "htb", "rate", total, "ceil", total, "burst", BURST, "cburst", BURST)
+    run("tc", "class", "add", "dev", dev, "parent", f"{ROOT}:1", "classid", f"{ROOT}:10",
+        "htb", "rate", total, "ceil", total, "burst", BURST, "cburst", BURST, "prio", "0")
+    run("tc", "class", "add", "dev", dev, "parent", f"{ROOT}:1", "classid", f"{ROOT}:20",
+        "htb", "rate", heavy, "ceil", heavy, "prio", "1")
+    for cls in ("10", "20"):
+        run("tc", "qdisc", "add", "dev", dev, "parent", f"{ROOT}:{cls}",
+            "handle", f"{cls}:", "fq_codel")
+    run("tc", "filter", "add", "dev", dev, "parent", f"{ROOT}:", "protocol", "all",
+        "prio", "1", "handle", f"{MARK_HEAVY:#x}/{LANE_MASK:#x}", "fw", "flowid", f"{ROOT}:20")
+
+
+def ingress_to_ifb(dev):
+    run("tc", "qdisc", "del", "dev", dev, "ingress", check=False)
+    run("tc", "qdisc", "add", "dev", dev, "handle", "ffff:", "ingress")
+    run("tc", "filter", "add", "dev", dev, "parent", "ffff:", "protocol", "all",
+        "prio", "1", "matchall", "action", "connmark", "pipe",
+        "action", "mirred", "egress", "redirect", "dev", IFB)
+
+
+def shape_devs(cfg):
+    devs = [iface_of(cfg)] + list(cfg["also_shape"])
+    return [d for d in devs if d and dev_exists(d)]
+
+
+def apply(mode, cfg):
+    total = cfg["line_rate"] if mode == "normal" else cfg["over_rate"]
+    heavy = cfg["heavy_rate"] if mode == "normal" else cfg["over_heavy_rate"]
+    run("sysctl", "-qw", "net.netfilter.nf_conntrack_acct=1")
+    run("modprobe", "ifb")
+    run("ip", "link", "add", IFB, "type", "ifb", check=False)
+    run("ip", "link", "set", IFB, "up")
+    subprocess.run(["nft", "delete", "table", "inet", NFT_TABLE], capture_output=True)
+    subprocess.run(["nft", "-f", "-"], input=nft_rules(cfg), text=True, check=True,
+                   capture_output=True)
+    htb(IFB, total, heavy)
+    for dev in shape_devs(cfg):
+        htb(dev, total, heavy)
+        ingress_to_ifb(dev)
+    for path in cfg["touch_while_active"]:
+        open(path, "a").close()
+    log(f"applied {mode}: fast lane {total}, heavy lane {heavy}")
+
+
+def teardown(cfg):
+    for dev in shape_devs(cfg):
+        run("tc", "qdisc", "del", "dev", dev, "root", check=False)
+        run("tc", "qdisc", "del", "dev", dev, "ingress", check=False)
+    run("ip", "link", "del", IFB, check=False)
+    run("nft", "delete", "table", "inet", NFT_TABLE, check=False)
+    for path in cfg["touch_while_active"]:
+        if os.path.exists(path):
+            os.remove(path)
+    log("shaping removed")
+
+
+def shaping_present(cfg):
+    """Another shaper or a reconnect can wipe the qdiscs under us."""
+    for dev in shape_devs(cfg) + [IFB]:
+        if not dev_exists(dev):
+            return False
+        if f"htb {ROOT}:" not in run("tc", "qdisc", "show", "dev", dev, "root", check=False).stdout:
+            return False
+    for dev in shape_devs(cfg):
+        if "ffff:" not in run("tc", "qdisc", "show", "dev", dev, "ingress", check=False).stdout:
+            return False
+    return True
+
+
+# ---------- daemon ----------
+
+def tick(usage, cfg, applied):
+    today, cycle_day = dt.date.today(), int(cfg["cycle_day"])
+    usage = roll_usage(usage, cycle_start(today, cycle_day))
+    budget = allowance(parse_size(cfg["budget"]), today, cycle_day, usage.get("extra", 0))
+    dev = iface_of(cfg)
+    # Paused (e.g. plan temporarily unlimited): no counting, no shaping, no popups.
+    sl = dev is not None and not paused_until(cfg, today) and on_capped_network(cfg)
+    if dev is not None:
+        rx, tx = read_counters(dev)
+        if usage.get("last_dev") != dev:  # another interface's counters mean nothing here
+            usage["last_rx"] = usage["last_tx"] = None
+        if sl:
+            usage["rx"] += counter_delta(usage.get("last_rx"), rx)
+            usage["tx"] += counter_delta(usage.get("last_tx"), tx)
+        usage["last_rx"], usage["last_tx"], usage["last_dev"] = rx, tx, dev
+    used = usage["rx"] + usage["tx"]
+    usage["warned"] = prune_warnings(used, budget, usage["warned"])
+
+    for w in new_warnings(used, budget, usage["warned"]) if sl else []:
+        usage["warned"].append(w)
+        tail = (" Link is now slowed. `starcap bump 10G` to raise it." if w >= 1.0
+                else " `starcap status` for details.")
+        notify(f"starcap: {int(w * 100)}% of today's allowance",
+               f"{fmt_size(used)} of {fmt_size(budget)} allowed so far this cycle.{tail}")
+
+    mode = decide_mode(sl, used, budget)
+    want = (mode, cfg["line_rate"], cfg["heavy_rate"], cfg["over_rate"],
+            cfg["over_heavy_rate"], cfg["heavy_down"], cfg["heavy_up"],
+            json.dumps(cfg.get("exempt") or [], sort_keys=True))
+    if mode == "off":
+        if applied is not None:
+            teardown(cfg)
+        return usage, None
+    if want != applied or not shaping_present(cfg):
+        log(f"apply: {'settings changed' if want != applied else 'shaping was wiped'}")
+        apply(mode, cfg)
+    return usage, want
+
+
+def watch():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    usage, applied = load_json(USAGE, {}), None
+    if shaping_present(load_config()):
+        applied = ("stale",)  # left over from a crash: force a clean re-apply
+    while True:
+        try:
+            # Re-read each tick: `starcap set-used` / `bump` edit this file, and an
+            # in-memory copy would overwrite their change 2 s later.
+            usage = load_json(USAGE, usage)
+            usage, applied = tick(usage, load_config(), applied)
+            save_json(USAGE, usage)
+        except Exception as e:  # keep counting even if one tc call fails
+            log(f"tick failed: {e}")
+        time.sleep(POLL_SEC)
+
+
+# ---------- CLI ----------
+
+def status():
+    cfg, usage = load_config(), load_json(USAGE, {})
+    today, cycle_day = dt.date.today(), int(cfg["cycle_day"])
+    month = parse_size(cfg["budget"])
+    start, end = cycle_bounds(today, cycle_day)
+    extra = usage.get("extra", 0) if usage.get("cycle") == start.isoformat() else 0
+    budget = allowance(month, today, cycle_day, extra)
+    used = usage.get("rx", 0) + usage.get("tx", 0)
+    until = paused_until(cfg, today)
+    sl = on_capped_network(cfg)
+    daemon = run("systemctl", "is-active", "starcap", check=False).stdout.strip() or "unknown"
+    if until:
+        print(f"limits:       PAUSED until {until} (auto re-arms; `starcap resume` to end early)")
+    else:
+        print(f"limits:       {'ON' if daemon == 'active' else 'OFF - daemon ' + daemon}")
+    mode = decide_mode(sl and not until, used, budget)
+    print(f"capped net:   {'yes' if sl else 'no'} ({iface_of(cfg)})   mode: {mode}")
+    print(f"cycle from:   {usage.get('cycle', '?')} (resets on day {cfg['cycle_day']})")
+    days = (end - start).days
+    print(f"pace:         {fmt_size(month)} / {days} days = {fmt_size(month // days)}/day, "
+          f"day {(today - start).days + 1}, bumped +{fmt_size(extra)}")
+    print(f"used:         {fmt_size(used)} of {fmt_size(budget)} allowed so far "
+          f"({100 * used / budget:.1f}%)  down {fmt_size(usage.get('rx', 0))}, "
+          f"up {fmt_size(usage.get('tx', 0))}")
+    print(f"lanes:        fast {cfg['line_rate']}, heavy {cfg['heavy_rate']} "
+          f"after {cfg['heavy_down']} down / {cfg['heavy_up']} up")
+    print(f"over budget:  whole link {cfg['over_rate']}, heavy {cfg['over_heavy_rate']}")
+    if cfg.get("exempt"):
+        print(f"never heavy:  {describe_exempt(cfg)}  (their bytes still count)")
+    return 0
+
+
+def set_config(**changes):
+    cfg = load_json(CONFIG, {})
+    cfg.update(changes)
+    save_json(CONFIG, cfg)
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    arg = argv[2] if len(argv) > 2 else None
+    if cmd == "status":
+        return status()
+    if cmd == "is-capped":
+        # Exit 0 on a capped network: gate cron jobs / systemd units on it.
+        cfg = load_config()
+        return 0 if not paused_until(cfg, dt.date.today()) and on_capped_network(cfg) else 1
+    if cmd == "is-paused":
+        return 0 if paused_until(load_config(), dt.date.today()) else 1
+    if cmd == "watch":
+        watch()
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", os.path.abspath(argv[0])] + argv[1:])
+    if cmd == "off":
+        teardown(load_config())
+        return 0
+    if cmd == "pause":
+        if arg is None:
+            print("usage: starcap pause <30d|YYYY-MM-DD>", file=sys.stderr)
+            return 2
+        until = parse_until(arg, dt.date.today())
+        set_config(paused_until=until.isoformat())
+        print(f"starcap: limits paused until {until}; they re-arm on their own that day")
+        return 0
+    if cmd == "resume":
+        set_config(paused_until=None)
+        print("starcap: limits back on")
+        return 0
+    if cmd == "bump":
+        # Extra on top of the daily pace, this cycle only (roll_usage clears it).
+        usage = load_json(USAGE, {})
+        usage["extra"] = usage.get("extra", 0) + parse_size(arg or "10G")
+        save_json(USAGE, usage)
+        print(f"starcap: +{fmt_size(usage['extra'])} on top of the daily pace this cycle")
+        return 0
+    if cmd == "set-used":
+        # Seed from the provider's app: the daemon only sees traffic since it started.
+        usage = load_json(USAGE, {})
+        usage["rx"], usage["tx"] = parse_size(arg or "0"), 0
+        usage["warned"] = []  # tick re-fires whichever thresholds are really crossed
+        save_json(USAGE, usage)
+        print(f"starcap: used this cycle set to {fmt_size(usage['rx'])}")
+        return 0
+    if cmd == "exempt":
+        # exempt <address> <udp ports>: a real-time stream that must not be slowed past the threshold.
+        if arg is None or argv[3:4] == []:
+            print("usage: starcap exempt <address> <udp ports, comma separated>", file=sys.stderr)
+            return 2
+        entry = {"to": arg, "udp": parse_ports(argv[3])}
+        exempt_rules({"exempt": [entry]})  # refuse before anything is written
+        cfg = load_json(CONFIG, {})
+        others = [e for e in cfg.get("exempt") or [] if e.get("to") != arg]
+        set_config(exempt=[*others, entry])
+        print(f"starcap: connections to {arg} on udp {argv[3]} never turn heavy; their bytes still count")
+        return 0
+    if cmd == "unexempt":
+        if arg is None:
+            print("usage: starcap unexempt <address>", file=sys.stderr)
+            return 2
+        cfg = load_json(CONFIG, {})
+        set_config(exempt=[e for e in cfg.get("exempt") or [] if e.get("to") != arg])
+        print(f"starcap: no exemption for {arg}")
+        return 0
+    if cmd in ("budget", "cycle-day", "heavy-rate", "heavy-after"):
+        if arg is None:
+            print(f"usage: starcap {cmd} <value>", file=sys.stderr)
+            return 2
+        key = {"budget": "budget", "cycle-day": "cycle_day",
+               "heavy-rate": "heavy_rate", "heavy-after": "heavy_down"}[cmd]
+        if key == "cycle_day":
+            cycle_start(dt.date.today(), int(arg))  # validates
+            arg = int(arg)
+        elif key == "heavy_rate":
+            if not re.fullmatch(r"\d+(\.\d+)?[kmg]?bit", arg, re.I):
+                raise ValueError(f"rate like 4mbit or 512kbit, got {arg!r}")
+        else:
+            parse_size(arg)
+        set_config(**{key: arg})
+        print(f"starcap: {key} = {arg}")
+        return 0
+    print(__doc__)
+    print("usage: starcap {status|is-capped|is-paused|pause 30d|resume|bump [10G]|budget 30G|cycle-day N|"
+          "heavy-rate 4mbit|heavy-after 25M|exempt <address> <udp ports>|unexempt <address>|"
+          "set-used 12G|off|watch}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
